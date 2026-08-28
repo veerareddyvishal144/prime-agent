@@ -14,7 +14,7 @@ import {
 	type OAuthLoginCallbacks,
 	type OAuthProviderId,
 } from "@earendil-works/pi-ai";
-import { getOAuthApiKey, getOAuthProvider, getOAuthProviders } from "@earendil-works/pi-ai/oauth";
+import { getOAuthProvider, getOAuthProviders } from "@earendil-works/pi-ai/oauth";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
@@ -687,6 +687,25 @@ export class AuthStorage {
 	}
 
 	/**
+	 * Remove a provider's credential with the disk write verified: throws on any
+	 * load or write failure instead of recording it, so callers can refuse to
+	 * proceed while the credential may still exist on disk. Disk-authoritative
+	 * and idempotent — in-memory state is only updated after the write succeeds.
+	 */
+	removeVerified(provider: string): void {
+		this.storage.withLock((current) => {
+			const currentData = this.parseStorageData(current);
+			if (!(provider in currentData)) return { result: undefined };
+			const merged: AuthStorageData = { ...currentData };
+			delete merged[provider];
+			return { result: undefined, next: JSON.stringify(merged, null, 2) };
+		});
+		delete this.data[provider];
+		// Post-success only: a failed removal must not make a stale-marked credential selectable again.
+		this.clearStaleAuthSource(provider, "stored");
+	}
+
+	/**
 	 * List all providers with credentials.
 	 */
 	list(): string[] {
@@ -760,6 +779,11 @@ export class AuthStorage {
 	/**
 	 * Refresh OAuth token with backend locking to prevent race conditions.
 	 * Multiple pi instances may try to refresh simultaneously when tokens expire.
+	 *
+	 * The provider refresh is a network round-trip, so it runs WITHOUT the lock
+	 * held; otherwise a slow provider would block every other process touching
+	 * auth.json. The lock is only held while reading and while persisting, and
+	 * the write is skipped when the stored credentials changed in the meantime.
 	 */
 	private async refreshOAuthTokenWithLock(
 		providerId: OAuthProviderId,
@@ -769,7 +793,40 @@ export class AuthStorage {
 			return null;
 		}
 
-		const result = await this.storage.withLockAsync(async (current) => {
+		type RefreshCheck = {
+			fresh: { apiKey: string; newCredentials: OAuthCredentials } | null;
+			expired: OAuthCredential | null;
+		};
+
+		const check = await this.storage.withLockAsync<RefreshCheck>(async (current) => {
+			const currentData = this.parseStorageData(current);
+			this.data = currentData;
+			this.loadError = null;
+
+			const cred = currentData[providerId];
+			if (cred?.type !== "oauth") {
+				return { result: { fresh: null, expired: null } };
+			}
+
+			if (Date.now() < cred.expires) {
+				return { result: { fresh: { apiKey: provider.getApiKey(cred), newCredentials: cred }, expired: null } };
+			}
+
+			return { result: { fresh: null, expired: cred } };
+		});
+
+		if (check.fresh) {
+			return check.fresh;
+		}
+		const snapshot = check.expired;
+		if (!snapshot) {
+			return null;
+		}
+
+		// Refresh tokens rotate on use, so a discarded duplicate result must never be written.
+		const newCredentials = await provider.refreshToken(snapshot);
+
+		return await this.storage.withLockAsync(async (current) => {
 			const currentData = this.parseStorageData(current);
 			this.data = currentData;
 			this.loadError = null;
@@ -779,32 +836,22 @@ export class AuthStorage {
 				return { result: null };
 			}
 
-			if (Date.now() < cred.expires) {
+			if (cred.refresh !== snapshot.refresh || cred.expires !== snapshot.expires) {
+				// Another process updated the credentials while we refreshed; drop our result.
 				return { result: { apiKey: provider.getApiKey(cred), newCredentials: cred } };
-			}
-
-			const oauthCreds: Record<string, OAuthCredentials> = {};
-			for (const [key, value] of Object.entries(currentData)) {
-				if (value.type === "oauth") {
-					oauthCreds[key] = value;
-				}
-			}
-
-			const refreshed = await getOAuthApiKey(providerId, oauthCreds);
-			if (!refreshed) {
-				return { result: null };
 			}
 
 			const merged: AuthStorageData = {
 				...currentData,
-				[providerId]: { type: "oauth", ...refreshed.newCredentials },
+				[providerId]: { type: "oauth", ...newCredentials },
 			};
 			this.data = merged;
 			this.loadError = null;
-			return { result: refreshed, next: JSON.stringify(merged, null, 2) };
+			return {
+				result: { apiKey: provider.getApiKey(newCredentials), newCredentials },
+				next: JSON.stringify(merged, null, 2),
+			};
 		});
-
-		return result;
 	}
 
 	/**
@@ -819,7 +866,7 @@ export class AuthStorage {
 		providerId: string,
 		options?: { includeFallback?: boolean },
 	): Promise<AuthApiKeyResult> {
-		// Runtime override takes highest priority
+		// Runtime overrides take precedence over stored credentials and environment keys.
 		const runtimeCandidate = this.getRuntimeAuthCandidate(providerId);
 		const runtimeKey = this.runtimeOverrides.get(providerId);
 		if (runtimeKey && runtimeCandidate && !this.isAuthSourceStale(providerId, runtimeCandidate)) {
@@ -883,15 +930,12 @@ export class AuthStorage {
 			if (storedCandidate && !this.isAuthSourceStale(providerId, storedCandidate)) {
 				const provider = getOAuthProvider(providerId);
 				if (!provider) {
-					// Unknown OAuth provider, can't get API key
 					return {};
 				}
-
-				// Check if token needs refresh
+				// Lock refreshes so concurrent instances cannot race on the credential file.
 				const needsRefresh = Date.now() >= cred.expires;
 
 				if (needsRefresh) {
-					// Use locked refresh to prevent race conditions
 					try {
 						const result = await this.refreshOAuthTokenWithLock(providerId);
 						if (result) {
@@ -905,12 +949,11 @@ export class AuthStorage {
 						}
 					} catch (error) {
 						this.recordError(error);
-						// Refresh failed - re-read file to check if another instance succeeded
+						// A peer may have refreshed successfully; reload before treating this refresh as failed.
 						this.reload();
 						const updatedCred = this.data[providerId];
 
 						if (updatedCred?.type === "oauth" && Date.now() < updatedCred.expires) {
-							// Another instance refreshed successfully, use those credentials
 							const updatedCandidate = this.getStoredAuthCandidate(providerId);
 							return {
 								apiKey: provider.getApiKey(updatedCred),
@@ -920,12 +963,10 @@ export class AuthStorage {
 							};
 						}
 
-						// Refresh truly failed - return undefined so model discovery skips this provider
-						// User can /login to re-authenticate (credentials preserved for retry)
+						// Preserve credentials for a later /login retry while discovery skips this provider.
 						return {};
 					}
 				} else {
-					// Token not expired, use current access token
 					return {
 						apiKey: provider.getApiKey(cred),
 						sourceToken: this.getAuthSourceTokenForCandidate(providerId, storedCandidate),
@@ -933,8 +974,7 @@ export class AuthStorage {
 				}
 			}
 		}
-
-		// Other providers preserve auth.json priority over environment variables.
+		// Stored auth wins over environment variables for non-Prime-Inference providers.
 		if (
 			providerId !== PRIME_INFERENCE_PROVIDER_ID &&
 			envKey &&
@@ -946,8 +986,6 @@ export class AuthStorage {
 				sourceToken: this.getAuthSourceTokenForCandidate(providerId, envCandidate),
 			};
 		}
-
-		// Fall back to custom resolver (e.g., models.json custom providers)
 		if (options?.includeFallback !== false) {
 			const fallbackCandidate = this.getFallbackAuthCandidate(providerId);
 			if (fallbackCandidate && !this.isAuthSourceStale(providerId, fallbackCandidate)) {
